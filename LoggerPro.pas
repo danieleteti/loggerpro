@@ -388,9 +388,13 @@ type
   private
     FQueue: TThreadSafeQueue<TLogItem>;
     FAppenders: TLogAppenderList;
+    // Owned by the TCustomLogWriter. Guards FAppenders and FAppendersDecorators,
+    // which are read here and modified by AddAppender/DelAppender.
+    FAppendersLock: TObject;
     FEventsHandlers: TLoggerProEventsHandler;
     FAppendersDecorators: TObjectList<TAppenderAdapter>;
-    function BuildAppenderAdapters: TAppenderAdapterList;
+    function BuildAppenderAdapters(const aAppenders: TArray<ILogAppender>): TAppenderAdapterList;
+    procedure AttachAdapter(const aAppender: ILogAppender);
     procedure DispatchLogItem(const aLogItem: TLogItem);
     procedure DoOnAppenderError(const FailAppenderClassName: string; const aFailedLogItem: TLogItem; const aReason: TLogErrorReason;
       var aAction: TLogErrorAction);
@@ -399,7 +403,7 @@ type
     procedure Execute; override;
     procedure DoTerminate; override;
   public
-    constructor Create(aAppenders: TLogAppenderList);
+    constructor Create(aAppenders: TLogAppenderList; aAppendersLock: TObject);
     destructor Destroy; override;
 
     property EventsHandlers: TLoggerProEventsHandler read FEventsHandlers write SetEventsHandlers;
@@ -1813,37 +1817,50 @@ begin
 end;
 
 procedure TCustomLogWriter.AddAppender(const aAppender: ILogAppender);
+var
+  lAdaptersPublished: Boolean;
 begin
+  // FLock is shared with the logger thread (see TLoggerThread.Execute).
+  // If its adapters are not published yet, the logger thread creates the
+  // adapter for this appender when it publishes them; otherwise we do it.
   TMonitor.Enter(FLock);
   try
     Self.FLogAppenders.Add(aAppender);
-    if Assigned(Self.FLoggerThread.FAppendersDecorators) then
-      Self.FLoggerThread.FAppendersDecorators.Add(TLoggerThread.TAppenderAdapter.Create(aAppender));
+    lAdaptersPublished := Assigned(Self.FLoggerThread.FAppendersDecorators);
   finally
     TMonitor.Exit(FLock);
   end;
+  if lAdaptersPublished then
+    Self.FLoggerThread.AttachAdapter(aAppender);
 end;
 
 procedure TCustomLogWriter.DelAppender(const aAppender: ILogAppender);
 var
   i: Integer;
+  lRemoved: TList<TLoggerThread.TAppenderAdapter>;
 begin
-  TMonitor.Enter(FLock);
+  lRemoved := TList<TLoggerThread.TAppenderAdapter>.Create;
   try
-    i := Self.FLoggerThread.FAppenders.IndexOf(aAppender);
-    if i >= 0 then
-      Self.FLoggerThread.FAppenders.Delete(i);
+    TMonitor.Enter(FLock);
+    try
+      // FLogAppenders and FLoggerThread.FAppenders are the same list
+      i := Self.FLogAppenders.IndexOf(aAppender);
+      if i >= 0 then
+        Self.FLogAppenders.Delete(i);
 
-    i := Self.FLogAppenders.IndexOf(aAppender);
-    if i >= 0 then
-      Self.FLogAppenders.Delete(i);
-
-    if Assigned(Self.FLoggerThread.FAppendersDecorators) then
-      for i := Self.FLoggerThread.FAppendersDecorators.Count - 1 downto 0 do
-        if Self.FLoggerThread.FAppendersDecorators[i].FLogAppender = aAppender then
-          Self.FLoggerThread.FAppendersDecorators.Delete(i);
+      if Assigned(Self.FLoggerThread.FAppendersDecorators) then
+        for i := Self.FLoggerThread.FAppendersDecorators.Count - 1 downto 0 do
+          if Self.FLoggerThread.FAppendersDecorators[i].FLogAppender = aAppender then
+            lRemoved.Add(Self.FLoggerThread.FAppendersDecorators.Extract(Self.FLoggerThread.FAppendersDecorators[i]));
+    finally
+      TMonitor.Exit(FLock);
+    end;
+    // Stop the removed appender threads outside the lock so dispatching is
+    // not blocked while they drain.
+    for i := 0 to lRemoved.Count - 1 do
+      lRemoved[i].Free;
   finally
-    TMonitor.Exit(FLock);
+    lRemoved.Free;
   end;
 end;
 
@@ -1865,7 +1882,7 @@ end;
 
 procedure TCustomLogWriter.Initialize(const aEventsHandler: TLoggerProEventsHandler);
 begin
-  FLoggerThread := TLoggerThread.Create(FLogAppenders);
+  FLoggerThread := TLoggerThread.Create(FLogAppenders, FLock);
   FLoggerThread.EventsHandlers := aEventsHandler;
   FLoggerThread.Start;
   if not System.IsLibrary then
@@ -2238,10 +2255,11 @@ end;
 
 { TLogger.TLoggerThread }
 
-constructor TLoggerThread.Create(aAppenders: TLogAppenderList);
+constructor TLoggerThread.Create(aAppenders: TLogAppenderList; aAppendersLock: TObject);
 begin
   FQueue := TThreadSafeQueue<TLogItem>.Create(DefaultLoggerProMainQueueSize, 500);
   FAppenders := aAppenders;
+  FAppendersLock := aAppendersLock;
   inherited Create(true);
   FreeOnTerminate := False;
 end;
@@ -2272,33 +2290,49 @@ var
   I: Integer;
   lAction: TLogErrorAction;
 begin
-  for I := 0 to FAppendersDecorators.Count - 1 do
-  begin
-    if aLogItem.LogType >= FAppendersDecorators[I].GetMinimumLevel then
+  // AddAppender/DelAppender change FAppendersDecorators from other threads
+  TMonitor.Enter(FAppendersLock);
+  try
+    for I := 0 to FAppendersDecorators.Count - 1 do
     begin
-      if not FAppendersDecorators[I].EnqueueLog(aLogItem) then
+      if aLogItem.LogType >= FAppendersDecorators[I].GetMinimumLevel then
       begin
-        lAction := TLogErrorAction.SkipNewest; // default
-        DoOnAppenderError(TObject(FAppendersDecorators[I].FLogAppender).ClassName, aLogItem,
-          TLogErrorReason.QueueFull, lAction);
-        case lAction of
-          TLogErrorAction.SkipNewest:
-            begin
-              // just skip the new message
-            end;
-          TLogErrorAction.DiscardOlder:
-            begin
-              // just remove the oldest log message
-              FAppendersDecorators[I].Queue.Dequeue.Free;
-            end;
+        if not FAppendersDecorators[I].EnqueueLog(aLogItem) then
+        begin
+          lAction := TLogErrorAction.SkipNewest; // default
+          DoOnAppenderError(TObject(FAppendersDecorators[I].FLogAppender).ClassName, aLogItem,
+            TLogErrorReason.QueueFull, lAction);
+          case lAction of
+            TLogErrorAction.SkipNewest:
+              begin
+                // just skip the new message
+              end;
+            TLogErrorAction.DiscardOlder:
+              begin
+                // just remove the oldest log message
+                FAppendersDecorators[I].Queue.Dequeue.Free;
+              end;
+          end;
         end;
       end;
     end;
+  finally
+    TMonitor.Exit(FAppendersLock);
   end;
 end;
 
 var
   gAdapterLifecycleLock: TCriticalSection = nil;
+
+function ContainsAppender(const aAppenders: TArray<ILogAppender>; const aAppender: ILogAppender): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(aAppenders) do
+    if aAppenders[I] = aAppender then
+      Exit(True);
+  Result := False;
+end;
 
 procedure TLoggerThread.Execute;
 var
@@ -2306,6 +2340,9 @@ var
   lLogItem: TLogItem;
   I: Integer;
   lWaitResult: TWaitResult;
+  lSnapshot: TArray<ILogAppender>;
+  lLateAppenders: TArray<ILogAppender>;
+  lDecorators: TAppenderAdapterList;
 begin
   // Serialize adapter lifecycle across ALL TLoggerThread instances in the
   // process. Without this CS, rapid create-tear-down-create sequences
@@ -2316,13 +2353,41 @@ begin
   // thread never gets scheduled for Setup. Holding the lock only around
   // the creation + destruction phases keeps normal runtime concurrency
   // intact.
+  //
+  // TCustomLogWriter.AddAppender may run concurrently with this build. The
+  // adapters are built from a snapshot WITHOUT holding FAppendersLock (each
+  // adapter waits for its appender's Setup, which may TThread.Synchronize
+  // with a thread that is itself waiting for the lock). Appenders added
+  // while the build runs are picked up when the list is published below;
+  // AddAppender calls after that attach their own adapter.
+  TMonitor.Enter(FAppendersLock);
+  try
+    lSnapshot := FAppenders.ToArray;
+  finally
+    TMonitor.Exit(FAppendersLock);
+  end;
+
   gAdapterLifecycleLock.Enter;
   try
-    FAppendersDecorators := BuildAppenderAdapters;
+    lDecorators := BuildAppenderAdapters(lSnapshot);
   finally
     gAdapterLifecycleLock.Leave;
   end;
+
+  lLateAppenders := nil;
+  TMonitor.Enter(FAppendersLock);
   try
+    FAppendersDecorators := lDecorators;
+    for I := 0 to FAppenders.Count - 1 do
+      if not ContainsAppender(lSnapshot, FAppenders[I]) then
+        lLateAppenders := lLateAppenders + [FAppenders[I]];
+  finally
+    TMonitor.Exit(FAppendersLock);
+  end;
+  try
+    for I := 0 to High(lLateAppenders) do
+      AttachAdapter(lLateAppenders[I]);
+
     while (not Terminated) or (FQueue.QueueSize > 0) do
     begin
       lWaitResult := FQueue.Dequeue(lQSize, lLogItem);
@@ -2361,14 +2426,29 @@ begin
     // a slow appender (e.g. console under debugger) delayed every later
     // appender. That caused handle-release races when the next section
     // re-opened the same resources before the previous one had let go.
-    for I := 0 to FAppendersDecorators.Count - 1 do
-      FAppendersDecorators[I].SignalTerminate;
-    for I := 0 to FAppendersDecorators.Count - 1 do
-      FAppendersDecorators[I].WaitForExit;
+    //
+    // Unpublish the list first (under the lock) so a late AddAppender or
+    // DelAppender no longer touches it, then drain without holding the lock.
+    TMonitor.Enter(FAppendersLock);
+    try
+      FAppendersDecorators := nil;
+    finally
+      TMonitor.Exit(FAppendersLock);
+    end;
+    for I := 0 to lDecorators.Count - 1 do
+      lDecorators[I].SignalTerminate;
+    for I := 0 to lDecorators.Count - 1 do
+      lDecorators[I].WaitForExit;
   finally
+    TMonitor.Enter(FAppendersLock);
+    try
+      FAppendersDecorators := nil;
+    finally
+      TMonitor.Exit(FAppendersLock);
+    end;
     gAdapterLifecycleLock.Enter;
     try
-      FAppendersDecorators.Free;
+      lDecorators.Free;
     finally
       gAdapterLifecycleLock.Leave;
     end;
@@ -2380,20 +2460,41 @@ begin
   FEventsHandlers := Value;
 end;
 
-function TLoggerThread.BuildAppenderAdapters: TAppenderAdapterList;
+function TLoggerThread.BuildAppenderAdapters(const aAppenders: TArray<ILogAppender>): TAppenderAdapterList;
 var
   I: Integer;
 begin
   Result := TAppenderAdapterList.Create;
   try
-    for I := 0 to FAppenders.Count - 1 do
+    for I := 0 to High(aAppenders) do
     begin
-      Result.Add(TAppenderAdapter.Create(FAppenders[I]));
+      Result.Add(TAppenderAdapter.Create(aAppenders[I]));
     end;
   except
     Result.Free;
     raise;
   end;
+end;
+
+procedure TLoggerThread.AttachAdapter(const aAppender: ILogAppender);
+var
+  lAdapter: TAppenderAdapter;
+begin
+  // Created outside FAppendersLock: the constructor waits for the appender's
+  // Setup, and dispatching must not be blocked meanwhile.
+  lAdapter := TAppenderAdapter.Create(aAppender);
+  TMonitor.Enter(FAppendersLock);
+  try
+    if Assigned(FAppendersDecorators) and (FAppenders.IndexOf(aAppender) >= 0) then
+    begin
+      FAppendersDecorators.Add(lAdapter);
+      lAdapter := nil;
+    end;
+  finally
+    TMonitor.Exit(FAppendersLock);
+  end;
+  // The logger shut down, or the appender was removed, while Setup ran
+  lAdapter.Free;
 end;
 
 constructor TLogItem.Create(const aType: TLogType; const aMessage, aTag: string; const aTimeStamp: TDateTime; const aThreadID: TThreadID);
