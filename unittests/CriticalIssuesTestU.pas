@@ -47,6 +47,20 @@ type
     // A WriteLog that hangs (no exception) must not block Log.* callers
     [Test]
     procedure TestHungAppenderDoesNotBlockCallers;
+
+    // AddAppender called while the logger thread is still building its
+    // adapters must not be silently ignored
+    [Test]
+    [RepeatTest(3)]
+    procedure TestAddAppenderWhileAdaptersAreBuilt;
+
+    [Test]
+    procedure TestAddAppenderAfterStartup;
+
+    // AddAppender/DelAppender while items are being dispatched must not
+    // corrupt the adapter list
+    [Test]
+    procedure TestAddDelAppenderWhileLogging;
   end;
 
 implementation
@@ -356,6 +370,105 @@ begin
   finally
     lRelease.Free;
   end;
+end;
+
+function NewCountingAppender(var aCounter: Integer): ILogAppender;
+var
+  lCounter: PInteger;
+begin
+  lCounter := @aCounter;
+  Result := TMyAppender.Create(
+    procedure begin end,
+    procedure begin end,
+    procedure(aLogItem: TLogItem)
+    begin
+      TInterlocked.Increment(lCounter^);
+    end);
+end;
+
+function NewSlowSetupAppender(const aSetupMs: Cardinal): ILogAppender;
+begin
+  Result := TMyAppender.Create(
+    procedure
+    begin
+      Sleep(aSetupMs);
+    end,
+    procedure begin end,
+    procedure(aLogItem: TLogItem) begin end);
+end;
+
+procedure TCriticalIssuesTest.TestAddAppenderWhileAdaptersAreBuilt;
+var
+  lLog: ILogWriter;
+  lReceived: Integer;
+begin
+  lReceived := 0;
+  // The logger thread spends ~300 ms building the adapter for this appender
+  lLog := LoggerProBuilder
+    .WriteToAppender(NewSlowSetupAppender(300))
+    .Build;
+  // ...so this AddAppender lands in the middle of the build
+  Sleep(50);
+  lLog.AddAppender(NewCountingAppender(lReceived));
+  lLog.Info('hello', 'TEST');
+  lLog.Shutdown;
+  Assert.AreEqual(1, lReceived, 'appender added during the adapter build received nothing');
+end;
+
+procedure TCriticalIssuesTest.TestAddAppenderAfterStartup;
+var
+  lLog: ILogWriter;
+  lReceived: Integer;
+begin
+  lReceived := 0;
+  lLog := LoggerProBuilder
+    .WriteToAppender(NewSlowSetupAppender(0))
+    .Build;
+  Sleep(200); // adapters are certainly published by now
+  lLog.AddAppender(NewCountingAppender(lReceived));
+  lLog.Info('hello', 'TEST');
+  lLog.Shutdown;
+  Assert.AreEqual(1, lReceived);
+end;
+
+procedure TCriticalIssuesTest.TestAddDelAppenderWhileLogging;
+const
+  CYCLES = 200;
+var
+  lLog: ILogWriter;
+  lStop: Boolean;
+  lProducer: TThread;
+  lAppender: ILogAppender;
+  lDummy: Integer;
+  I: Integer;
+begin
+  lDummy := 0;
+  lStop := False;
+  lLog := LoggerProBuilder
+    .WriteToAppender(NewSlowSetupAppender(0))
+    .Build;
+  lProducer := TThread.CreateAnonymousThread(
+    procedure
+    begin
+      while not lStop do
+        lLog.Info('spam', 'TEST');
+    end);
+  lProducer.FreeOnTerminate := False;
+  lProducer.Start;
+  try
+    for I := 1 to CYCLES do
+    begin
+      lAppender := NewCountingAppender(lDummy);
+      lLog.AddAppender(lAppender);
+      lLog.DelAppender(lAppender);
+    end;
+  finally
+    lStop := True;
+    lProducer.WaitFor;
+    lProducer.Free;
+  end;
+  lLog.Shutdown;
+  Assert.AreEqual(1, lLog.AppendersCount);
 end;
 
 initialization
