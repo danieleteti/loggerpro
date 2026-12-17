@@ -1,13 +1,9 @@
-min dpm client version: 1.0
-
+# DPM package spec file
+min dpm client version: 1.0.0
 metadata:
   id: DanieleTeti.LoggerPro
   version: 2.1.2
-  description: >
-    Professional, thread-safe and DLL-safe logging library for Delphi with a
-    fluent builder API and many appenders: file, JSONL, HTML, console, HTTP,
-    webhook, UDP Syslog, ElasticSearch, NSQ, e-mail, FireDAC DB, VCL controls,
-    OutputDebugString, Windows Event Log, memory and callback.
+  description: "Professional, thread-safe and DLL-safe logging library for Delphi with a fluent builder API and many appenders: file, JSONL, HTML, console, HTTP, webhook, UDP Syslog, ElasticSearch, NSQ, e-mail, FireDAC DB, VCL controls, OutputDebugString, Windows Event Log, memory and callback.\r\n"
   authors:
     - Daniele Teti
   projectUrl: https://github.com/danieleteti/loggerpro
@@ -15,7 +11,6 @@ metadata:
   repositoryType: git
   license: Apache-2.0
   copyright: Copyright (c) 2010-2026 Daniele Teti
-  readme: README.md
   tags:
     - logging
     - logger
@@ -23,27 +18,89 @@ metadata:
     - appender
     - syslog
     - elasticsearch
-  # No external DPM dependencies: VCL, FireDAC and Indy all ship with RAD
-  # Studio (Indy and FireDAC on every platform, Linux included). The VCL
-  # appenders are {$IF MSWINDOWS}-guarded and stay dormant on non-Windows
-  # targets, so the package is cross-platform.
-
-# LoggerPro is shipped as a source package: the consuming project compiles the
-# units directly, so no precompiled BPL is produced. Supported on every RAD
-# Studio release from 10.0 Seattle to 13 Florence. The cross-platform core and
-# the fluent builder work on Windows, Linux and macOS; the VCL/Windows-only
-# appenders activate on Windows targets only.
+  readme: README.md
+variables:
+  packageSource: ./packages/d$compilershortversion$
 targetPlatforms:
-  - compiler from: 10.0
-    compiler to: 13.0
-    platforms: [Win32, Win64, Linux64, OSX64, OSXARM64]
-
+  - compiler from: delphi10.0
+    compiler to: delphi10.1
+    platforms:
+      - win32
+      - win64
+  - compiler: delphi10.2
+    platforms:
+      - win32
+      - win64
+      - linux64
+  - compiler from: delphi10.3
+    compiler to: delphi10.4
+    platforms:
+      - win32
+      - win64
+      - macos64
+      - linux64
+  - compiler from: delphi11.0
+    compiler to: delphi12.0
+    platforms:
+      - win32
+      - win64
+      - macos64
+      - macosarm64
+      - linux64
+  - compiler: delphi13.0
+    platforms:
+      - win32
+      - win64
+      - winarm64ec
+      - macos64
+      - macosarm64
+      - linux64
 templates:
   - name: default
+    dependencies:
+      - id: Indy.System
+        version: bundled
+      - id: Indy.Core
+        version: bundled
+      - id: Indy.Protocols
+        version: bundled
     source:
-      - src: ./*.pas
-        dest: src
-      - src: ./*.inc
-        dest: src
-      - src: ./README.md
-        dest: .
+      - src: "**.pas"
+        dest: /
+      - src: "**.inc"
+        dest: /
+      - src: $packageSource$/*.dpk
+      - src: $packageSource$/*.dproj
+    build:
+      - project: $packageSource$/loggerproRT.dproj
+        platforms:
+          - win32
+          - win64
+      - project: $packageSource$/loggerProRTX.dproj
+        platforms:
+          - macos64
+          - macosarm64
+          - linux64
+        excludeCompilers:
+          - delphi10.0
+          - delphi10.1
+    package definitions:
+      - project: $packageSource$/loggerproRTX.dproj
+        kind: runtime
+        files:
+          - /*.pas
+        exclude:
+          - LoggerPro.VCL*.pas
+          - LoggerPro.DBAppender.ADO.pas
+          - LoggerPro.WindowsEventLogAppender.pas
+          - LoggerPro.ExeWatchAppender.pas
+        requires:
+          - rtl
+          - FireDAC
+          - IndySystem
+          - IndyCore
+          - IndyProtocols
+        platforms:
+          - macos64
+          - macosarm64
+          - linux64
